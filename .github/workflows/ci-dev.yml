@@ -31,15 +31,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-
-      - name: Test wildcard-dns-http-server
-        working-directory: src/wildcard-dns-http-server
-        run: go test -race ./...
-
       - name: Build and push sslip
         uses: docker/build-push-action@v5
         with:
@@ -50,6 +41,15 @@ jobs:
             ghcr.io/wirenboard/sslipio:${{ env.BRANCH }}-${{ env.GIT_REVISION }}
             ghcr.io/wirenboard/sslipio:${{ env.BRANCH }}
       
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Test wildcard-dns-http-server
+        working-directory: src/wildcard-dns-http-server
+        run: go test -race ./...
 
       - name: Build and push wildcard-dns-http-server
         uses: docker/build-push-action@v5
