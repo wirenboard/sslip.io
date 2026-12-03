@@ -1,7 +1,6 @@
 package main
 
 import (
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -37,30 +36,28 @@ func newTxtStore(lifetime time.Duration) *txtStore {
 }
 
 // maxValuesPerName bounds the values kept per name. A handful is all concurrent
-// validations need, and the reply must fit a 512-byte UDP message.
+// validations need. Six ACME DNS-01 values (43 bytes each) at the longest PLC name,
+// _acme-challenge.<16-char serial>.ip.wirenboard.com., make a 404-byte reply, within
+// 512 bytes; buildReply leaves out the oldest values should a reply still not fit.
 const maxValuesPerName = 6
 
-// add publishes value at domain. Publishing a value that is already there only
-// extends its lifetime. Beyond maxValuesPerName values, the oldest are dropped.
+// add publishes value at domain as its newest value; publishing a value that is already
+// there moves it to newest and extends its lifetime. Beyond maxValuesPerName values, the
+// oldest are dropped.
 func (s *txtStore) add(domain, value string) {
 	domain = strings.ToLower(domain)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	expires := now.Add(s.lifetime)
-	records := s.records[domain]
-	found := false
-	for i := range records {
-		if records[i].value == value {
-			records[i].expires = expires
-			found = true
+	kept := s.records[domain][:0]
+	for _, r := range s.records[domain] {
+		if r.value != value {
+			kept = append(kept, r)
 		}
 	}
-	if !found {
-		records = append(records, txtRecord{value: value, expires: expires})
-	}
-	// oldest first: get() returns values in this order
-	sort.SliceStable(records, func(i, j int) bool { return records[i].expires.Before(records[j].expires) })
+	// Every value gets the same lifetime, so appending keeps the slice oldest first,
+	// the order get() returns and buildReply drops from.
+	records := append(kept, txtRecord{value: value, expires: now.Add(s.lifetime)})
 	if len(records) > maxValuesPerName {
 		records = records[len(records)-maxValuesPerName:]
 	}

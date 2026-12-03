@@ -30,7 +30,8 @@ type Txt struct {
 
 func main() {
 	recordLifetime := flag.Duration("record-lifetime", 5*time.Minute,
-		"how long a TXT value published through /update is served; ACME validation takes seconds to minutes")
+		"how long a TXT value published through /update is served; must outlast the slowest CA validation "+
+			"(seconds to minutes), raise it if validations fail with a missing TXT record")
 	flag.Parse()
 	txts = newTxtStore(*recordLifetime)
 
@@ -89,6 +90,9 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 	queryRaw := make([]byte, 512)
 	for {
 		_, addr, err := conn.ReadFromUDP(queryRaw)
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 		if err != nil {
 			log.Println("DNS: " + err.Error())
 			continue
@@ -145,24 +149,26 @@ func buildReply(query dnsmessage.Message) ([]byte, []string, error) {
 		},
 		Questions: query.Questions,
 	}
-	for {
-		reply.Answers = reply.Answers[:0]
-		for _, txt := range values {
-			reply.Answers = append(reply.Answers, dnsmessage.Resource{
-				Header: dnsmessage.ResourceHeader{
-					Name:  question.Name,
-					Type:  dnsmessage.TypeTXT,
-					Class: dnsmessage.ClassINET,
-					TTL:   60,
-				},
-				Body: &dnsmessage.TXTResource{TXT: []string{txt}},
-			})
+	answers := make([]dnsmessage.Resource, len(values))
+	for i, txt := range values {
+		answers[i] = dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{
+				Name:  question.Name,
+				Type:  dnsmessage.TypeTXT,
+				Class: dnsmessage.ClassINET,
+				TTL:   60,
+			},
+			Body: &dnsmessage.TXTResource{TXT: []string{txt}},
 		}
+	}
+	for {
+		reply.Answers = answers
 		replyRaw, err := reply.Pack()
-		if err != nil || len(replyRaw) <= maxUDPReply || len(values) == 0 {
+		if err != nil || len(replyRaw) <= maxUDPReply || len(answers) == 0 {
 			return replyRaw, values, err
 		}
-		values = values[1:] // values are oldest first
+		// leave out the oldest value
+		answers, values = answers[1:], values[1:]
 		reply.Header.Truncated = true
 	}
 }

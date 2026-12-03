@@ -120,10 +120,13 @@ func TestDNSServerAnswersOverUDP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go dnsServer(conn, &wg)
+	defer func() {
+		conn.Close()
+		wg.Wait() // dnsServer returns once its socket is closed
+	}()
 
 	client, err := net.DialUDP("udp", nil, conn.LocalAddr().(*net.UDPAddr))
 	if err != nil {

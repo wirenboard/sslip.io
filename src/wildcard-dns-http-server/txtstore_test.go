@@ -18,7 +18,6 @@ func TestStoreKeepsSeveralValuesPerName(t *testing.T) {
 	s := storeAt(&now, time.Minute)
 	s.add("_acme-challenge.abc.example.com.", "first")
 	s.add("_ACME-challenge.ABC.example.com.", "second")
-	s.add("_acme-challenge.abc.example.com.", "first")
 
 	got := s.get("_acme-challenge.abc.example.com.")
 	if want := []string{"first", "second"}; !reflect.DeepEqual(got, want) {
@@ -105,5 +104,23 @@ func TestStoreKeepsOnlyTheNewestValues(t *testing.T) {
 	got := s.get("a.example.com.")
 	if len(got) != maxValuesPerName || got[0] != string(rune('a'+3)) || got[len(got)-1] != string(rune('a'+maxValuesPerName+2)) {
 		t.Fatalf("got %v, want the %d newest values, oldest first", got, maxValuesPerName)
+	}
+}
+
+func TestStoreRepublishedValueBecomesNewest(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := storeAt(&now, time.Hour)
+	values := []string{"a", "b", "c", "d", "e", "f"}[:maxValuesPerName]
+	for _, v := range values {
+		s.add("a.example.com.", v)
+		now = now.Add(time.Second)
+	}
+	s.add("a.example.com.", "a") // republished: now the newest, not the next to be dropped
+	now = now.Add(time.Second)
+	s.add("a.example.com.", "z")
+
+	want := append(append([]string{}, values[2:]...), "a", "z")
+	if got := s.get("a.example.com."); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
