@@ -29,7 +29,7 @@ type Txt struct {
 }
 
 func main() {
-	recordLifetime := flag.Duration("record-lifetime", 10*time.Minute,
+	recordLifetime := flag.Duration("record-lifetime", 5*time.Minute,
 		"how long a TXT value published through /update is served; ACME validation takes seconds to minutes")
 	flag.Parse()
 	txts = newTxtStore(*recordLifetime)
@@ -103,39 +103,7 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 			log.Printf("DNS: I expected one question but got %d.\n", len(query.Questions))
 			continue
 		}
-		// We only have TXT records. Any other question still gets an (empty) authoritative
-		// answer: left unanswered, a resolver that asks for the name's A, NS or SOA first
-		// (QNAME minimisation does) times out and may give up on the TXT lookup too.
-		var txtAnswers = []dnsmessage.Resource{}
-		var values []string
-		if query.Questions[0].Type == dnsmessage.TypeTXT {
-			values = txts.get(query.Questions[0].Name.String())
-		}
-		for _, txt := range values {
-			// one resource record per value: a CA looks for its own value among them
-			txtAnswers = append(txtAnswers, dnsmessage.Resource{
-				Header: dnsmessage.ResourceHeader{
-					Name:  query.Questions[0].Name,
-					Type:  dnsmessage.TypeTXT,
-					Class: dnsmessage.ClassINET,
-					TTL:   60,
-				},
-				Body: &dnsmessage.TXTResource{TXT: []string{txt}},
-			})
-		}
-		answer := strings.Join(values, `", "`)
-		
-		reply := dnsmessage.Message{
-			Header: dnsmessage.Header{
-				ID:               query.ID,
-				Response:         true,
-				Authoritative:    true,
-				RecursionDesired: query.RecursionDesired,
-			},
-			Questions: query.Questions,
-			Answers:   txtAnswers,
-		}
-		replyRaw, err := reply.Pack()
+		replyRaw, values, err := buildReply(query)
 		if err != nil {
 			log.Println("DNS: " + err.Error())
 			continue
@@ -145,7 +113,57 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 			log.Println("DNS: " + err.Error())
 			continue
 		}
-		log.Printf("DNS: %v.%d %s %s → \"%v\"\n", addr.IP, addr.Port, query.Questions[0].Type.String(), query.Questions[0].Name.String(), answer)
+		log.Printf("DNS: %v.%d %s %s → %q\n", addr.IP, addr.Port, query.Questions[0].Type.String(), query.Questions[0].Name.String(), values)
+	}
+}
+
+// maxUDPReply is the largest reply sent: the server speaks neither EDNS nor TCP.
+const maxUDPReply = 512
+
+// buildReply answers a single-question query from the TXT store and returns the packed
+// reply with the values it carries.
+//
+// Only TXT records exist here. Any other question still gets an (empty) authoritative
+// answer: left unanswered, a resolver that asks for the name's A, NS or SOA first
+// (QNAME minimisation does) times out and may give up on the TXT lookup too.
+//
+// Each value is its own resource record: a CA looks for its own value among them. If the
+// reply would exceed maxUDPReply, the oldest values are left out and the reply is marked
+// truncated.
+func buildReply(query dnsmessage.Message) ([]byte, []string, error) {
+	question := query.Questions[0]
+	var values []string
+	if question.Type == dnsmessage.TypeTXT {
+		values = txts.get(question.Name.String())
+	}
+	reply := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			ID:               query.ID,
+			Response:         true,
+			Authoritative:    true,
+			RecursionDesired: query.RecursionDesired,
+		},
+		Questions: query.Questions,
+	}
+	for {
+		reply.Answers = reply.Answers[:0]
+		for _, txt := range values {
+			reply.Answers = append(reply.Answers, dnsmessage.Resource{
+				Header: dnsmessage.ResourceHeader{
+					Name:  question.Name,
+					Type:  dnsmessage.TypeTXT,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.TXTResource{TXT: []string{txt}},
+			})
+		}
+		replyRaw, err := reply.Pack()
+		if err != nil || len(replyRaw) <= maxUDPReply || len(values) == 0 {
+			return replyRaw, values, err
+		}
+		values = values[1:] // values are oldest first
+		reply.Header.Truncated = true
 	}
 }
 

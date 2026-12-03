@@ -24,6 +24,10 @@ func TestStoreKeepsSeveralValuesPerName(t *testing.T) {
 	if want := []string{"first", "second"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
+	// resolvers may randomise the case of the name they ask for
+	if got, want := s.get("_ACME-Challenge.Abc.EXAMPLE.com."), []string{"first", "second"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("mixed-case lookup: got %v, want %v", got, want)
+	}
 	if got := s.get("_acme-challenge.other.example.com."); got != nil {
 		t.Fatalf("unrelated name: got %v, want nothing", got)
 	}
@@ -89,4 +93,17 @@ func TestStoreConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestStoreKeepsOnlyTheNewestValues(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := storeAt(&now, time.Hour)
+	for i := 0; i < maxValuesPerName+3; i++ {
+		s.add("a.example.com.", string(rune('a'+i)))
+		now = now.Add(time.Second)
+	}
+	got := s.get("a.example.com.")
+	if len(got) != maxValuesPerName || got[0] != string(rune('a'+3)) || got[len(got)-1] != string(rune('a'+maxValuesPerName+2)) {
+		t.Fatalf("got %v, want the %d newest values, oldest first", got, maxValuesPerName)
+	}
 }
