@@ -124,3 +124,14 @@ func TestStoreRepublishedValueBecomesNewest(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+func TestStoreRepublishingKeepsOneCopy(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := storeAt(&now, time.Minute)
+	s.add("a.example.com.", "a")
+	s.add("a.example.com.", "b")
+	s.add("a.example.com.", "a")
+	if got, want := s.get("a.example.com."), []string{"b", "a"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
