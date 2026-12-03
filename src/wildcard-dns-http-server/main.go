@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io/ioutil"
 	"log"
@@ -13,11 +14,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-var txts = map[string]string{}; // map is for storing the DNS TXT record
+// txts stores the DNS TXT records published through /update
+var txts *txtStore
 
 // Txt is for parsing the JSON POST to set the DNS TXT record
 type Txt struct {
@@ -26,6 +29,11 @@ type Txt struct {
 }
 
 func main() {
+	recordLifetime := flag.Duration("record-lifetime", 10*time.Minute,
+		"how long a TXT value published through /update is served; ACME validation takes seconds to minutes")
+	flag.Parse()
+	txts = newTxtStore(*recordLifetime)
+
 	var wg sync.WaitGroup
 	log.Println("DNS: starting up.")
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 53})
@@ -101,8 +109,9 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 			continue
 		}
 		var txtAnswers = []dnsmessage.Resource{}
-		var answer string
-		if txt, ok := txts[strings.ToLower(query.Questions[0].Name.String())]; ok {
+		values := txts.get(query.Questions[0].Name.String())
+		for _, txt := range values {
+			// one resource record per value: a CA looks for its own value among them
 			txtAnswers = append(txtAnswers, dnsmessage.Resource{
 				Header: dnsmessage.ResourceHeader{
 					Name:  query.Questions[0].Name,
@@ -112,8 +121,8 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 				},
 				Body: &dnsmessage.TXTResource{TXT: []string{txt}},
 			})
-			answer = txt
 		}
+		answer := strings.Join(values, `", "`)
 		
 		reply := dnsmessage.Message{
 			Header: dnsmessage.Header{
@@ -187,8 +196,9 @@ func updateTxtHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Println("HTTP: Creating new TXT record \"" + updateTxt.Txt + "\" for domain \"" + updateTxt.Domain + "\".")
-	// this is the money shot, where we create a new DNS TXT record to what was in the POST request
-	txts[updateTxt.Domain] = updateTxt.Txt
+	// this is the money shot, where we create a new DNS TXT record to what was in the POST request.
+	// It is added next to the values already published for the domain, not in their place.
+	txts.add(updateTxt.Domain, updateTxt.Txt)
 }
 func listLocalIPCIDRs() []string {
 	var ifaces []net.Interface

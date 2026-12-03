@@ -1,0 +1,92 @@
+package main
+
+import (
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+)
+
+func storeAt(t *time.Time, lifetime time.Duration) *txtStore {
+	s := newTxtStore(lifetime)
+	s.now = func() time.Time { return *t }
+	return s
+}
+
+func TestStoreKeepsSeveralValuesPerName(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := storeAt(&now, time.Minute)
+	s.add("_acme-challenge.abc.example.com.", "first")
+	s.add("_ACME-challenge.ABC.example.com.", "second")
+	s.add("_acme-challenge.abc.example.com.", "first")
+
+	got := s.get("_acme-challenge.abc.example.com.")
+	if want := []string{"first", "second"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := s.get("_acme-challenge.other.example.com."); got != nil {
+		t.Fatalf("unrelated name: got %v, want nothing", got)
+	}
+}
+
+func TestStoreExpiresValuesIndividually(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := storeAt(&now, time.Minute)
+	s.add("a.example.com.", "old")
+	now = now.Add(40 * time.Second)
+	s.add("a.example.com.", "new")
+	now = now.Add(30 * time.Second)
+
+	if got, want := s.get("a.example.com."), []string{"new"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	now = now.Add(time.Minute)
+	if got := s.get("a.example.com."); got != nil {
+		t.Fatalf("got %v, want nothing", got)
+	}
+}
+
+func TestStoreRepublishingExtendsLifetime(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := storeAt(&now, time.Minute)
+	s.add("a.example.com.", "v")
+	now = now.Add(50 * time.Second)
+	s.add("a.example.com.", "v")
+	now = now.Add(50 * time.Second)
+	if got, want := s.get("a.example.com."), []string{"v"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestStorePrunesExpiredNames(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := storeAt(&now, time.Minute)
+	s.add("a.example.com.", "v")
+	now = now.Add(2 * time.Minute)
+	s.add("b.example.com.", "v")
+	if _, ok := s.records["a.example.com."]; ok {
+		t.Fatal("expired name was not pruned")
+	}
+}
+
+// Run with -race: the DNS and HTTP goroutines use the store concurrently.
+func TestStoreConcurrentAccess(t *testing.T) {
+	s := newTxtStore(time.Minute)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 1000; j++ {
+				s.add("a.example.com.", "v")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 1000; j++ {
+				s.get("a.example.com.")
+			}
+		}()
+	}
+	wg.Wait()
+}
