@@ -103,13 +103,14 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 			log.Printf("DNS: I expected one question but got %d.\n", len(query.Questions))
 			continue
 		}
-		// We only return answers to TXT queries, nothing else
-		if query.Questions[0].Type != dnsmessage.TypeTXT {
-			log.Println("DNS: I expected a question for a TypeTXT record but got a question for a " + query.Questions[0].Type.String() + " record.")
-			continue
-		}
+		// We only have TXT records. Any other question still gets an (empty) authoritative
+		// answer: left unanswered, a resolver that asks for the name's A, NS or SOA first
+		// (QNAME minimisation does) times out and may give up on the TXT lookup too.
 		var txtAnswers = []dnsmessage.Resource{}
-		values := txts.get(query.Questions[0].Name.String())
+		var values []string
+		if query.Questions[0].Type == dnsmessage.TypeTXT {
+			values = txts.get(query.Questions[0].Name.String())
+		}
 		for _, txt := range values {
 			// one resource record per value: a CA looks for its own value among them
 			txtAnswers = append(txtAnswers, dnsmessage.Resource{
