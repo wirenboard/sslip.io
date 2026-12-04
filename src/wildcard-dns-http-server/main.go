@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io/ioutil"
 	"log"
@@ -13,11 +14,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-var txts = map[string]string{}; // map is for storing the DNS TXT record
+// txts stores the DNS TXT records published through /update
+var txts *txtStore
 
 // Txt is for parsing the JSON POST to set the DNS TXT record
 type Txt struct {
@@ -26,6 +29,12 @@ type Txt struct {
 }
 
 func main() {
+	recordLifetime := flag.Duration("record-lifetime", 5*time.Minute,
+		"how long a TXT value published through /update is served; must outlast the slowest CA validation "+
+			"(seconds to minutes), raise it if validations fail with a missing TXT record")
+	flag.Parse()
+	txts = newTxtStore(*recordLifetime)
+
 	var wg sync.WaitGroup
 	log.Println("DNS: starting up.")
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 53})
@@ -81,6 +90,9 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 	queryRaw := make([]byte, 512)
 	for {
 		_, addr, err := conn.ReadFromUDP(queryRaw)
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 		if err != nil {
 			log.Println("DNS: " + err.Error())
 			continue
@@ -95,37 +107,7 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 			log.Printf("DNS: I expected one question but got %d.\n", len(query.Questions))
 			continue
 		}
-		// We only return answers to TXT queries, nothing else
-		if query.Questions[0].Type != dnsmessage.TypeTXT {
-			log.Println("DNS: I expected a question for a TypeTXT record but got a question for a " + query.Questions[0].Type.String() + " record.")
-			continue
-		}
-		var txtAnswers = []dnsmessage.Resource{}
-		var answer string
-		if txt, ok := txts[strings.ToLower(query.Questions[0].Name.String())]; ok {
-			txtAnswers = append(txtAnswers, dnsmessage.Resource{
-				Header: dnsmessage.ResourceHeader{
-					Name:  query.Questions[0].Name,
-					Type:  dnsmessage.TypeTXT,
-					Class: dnsmessage.ClassINET,
-					TTL:   60,
-				},
-				Body: &dnsmessage.TXTResource{TXT: []string{txt}},
-			})
-			answer = txt
-		}
-		
-		reply := dnsmessage.Message{
-			Header: dnsmessage.Header{
-				ID:               query.ID,
-				Response:         true,
-				Authoritative:    true,
-				RecursionDesired: query.RecursionDesired,
-			},
-			Questions: query.Questions,
-			Answers:   txtAnswers,
-		}
-		replyRaw, err := reply.Pack()
+		replyRaw, values, err := buildReply(query)
 		if err != nil {
 			log.Println("DNS: " + err.Error())
 			continue
@@ -135,7 +117,62 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 			log.Println("DNS: " + err.Error())
 			continue
 		}
-		log.Printf("DNS: %v.%d %s %s → \"%v\"\n", addr.IP, addr.Port, query.Questions[0].Type.String(), query.Questions[0].Name.String(), answer)
+		log.Printf("DNS: %v.%d %s %s → %q\n", addr.IP, addr.Port, query.Questions[0].Type.String(), query.Questions[0].Name.String(), values)
+	}
+}
+
+// maxTXTValue is the longest TXT value accepted: one DNS character-string.
+const maxTXTValue = 255
+
+// maxUDPReply is the largest reply sent: the server speaks neither EDNS nor TCP.
+const maxUDPReply = 512
+
+// buildReply answers a single-question query from the TXT store and returns the packed
+// reply with the values it carries.
+//
+// Only TXT records exist here. Any other question still gets an (empty) authoritative
+// answer: left unanswered, a resolver that asks for the name's A, NS or SOA first
+// (QNAME minimisation does) times out and may give up on the TXT lookup too.
+//
+// Each value is its own resource record: a CA looks for its own value among them. If the
+// reply would exceed maxUDPReply, the oldest values are left out and the reply is marked
+// truncated.
+func buildReply(query dnsmessage.Message) ([]byte, []string, error) {
+	question := query.Questions[0]
+	var values []string
+	if question.Type == dnsmessage.TypeTXT {
+		values = txts.get(question.Name.String())
+	}
+	reply := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			ID:               query.ID,
+			Response:         true,
+			Authoritative:    true,
+			RecursionDesired: query.RecursionDesired,
+		},
+		Questions: query.Questions,
+	}
+	answers := make([]dnsmessage.Resource, len(values))
+	for i, txt := range values {
+		answers[i] = dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{
+				Name:  question.Name,
+				Type:  dnsmessage.TypeTXT,
+				Class: dnsmessage.ClassINET,
+				TTL:   60,
+			},
+			Body: &dnsmessage.TXTResource{TXT: []string{txt}},
+		}
+	}
+	for {
+		reply.Answers = answers
+		replyRaw, err := reply.Pack()
+		if err != nil || len(replyRaw) <= maxUDPReply || len(answers) == 0 {
+			return replyRaw, values, err
+		}
+		// leave out the oldest value
+		answers, values = answers[1:], values[1:]
+		reply.Header.Truncated = true
 	}
 }
 
@@ -176,6 +213,14 @@ func updateTxtHandler(w http.ResponseWriter, r *http.Request) {
 		log.Println("HTTP: " + err.Error())
 		return
 	}
+	// A DNS character-string holds at most 255 bytes. A longer value could not be packed
+	// into any reply, and would make every lookup of its name fail while it is stored.
+	if len(updateTxt.Txt) > maxTXTValue {
+		err = fmt.Errorf("txt value is %d bytes, at most %d allowed", len(updateTxt.Txt), maxTXTValue)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		log.Println("HTTP: " + err.Error())
+		return
+	}
 	if body, err = json.Marshal(updateTxt); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		log.Println("HTTP: " + err.Error())
@@ -187,8 +232,9 @@ func updateTxtHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Println("HTTP: Creating new TXT record \"" + updateTxt.Txt + "\" for domain \"" + updateTxt.Domain + "\".")
-	// this is the money shot, where we create a new DNS TXT record to what was in the POST request
-	txts[updateTxt.Domain] = updateTxt.Txt
+	// this is the money shot, where we create a new DNS TXT record to what was in the POST request.
+	// It is added next to the values already published for the domain, not in their place.
+	txts.add(updateTxt.Domain, updateTxt.Txt)
 }
 func listLocalIPCIDRs() []string {
 	var ifaces []net.Interface
