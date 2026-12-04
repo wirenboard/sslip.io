@@ -121,6 +121,9 @@ func dnsServer(conn *net.UDPConn, group *sync.WaitGroup) {
 	}
 }
 
+// maxTXTValue is the longest TXT value accepted: one DNS character-string.
+const maxTXTValue = 255
+
 // maxUDPReply is the largest reply sent: the server speaks neither EDNS nor TCP.
 const maxUDPReply = 512
 
@@ -207,6 +210,14 @@ func updateTxtHandler(w http.ResponseWriter, r *http.Request) {
 	var updateTxt Txt
 	if err := json.Unmarshal(body, &updateTxt); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Println("HTTP: " + err.Error())
+		return
+	}
+	// A DNS character-string holds at most 255 bytes. A longer value could not be packed
+	// into any reply, and would make every lookup of its name fail while it is stored.
+	if len(updateTxt.Txt) > maxTXTValue {
+		err = fmt.Errorf("txt value is %d bytes, at most %d allowed", len(updateTxt.Txt), maxTXTValue)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		log.Println("HTTP: " + err.Error())
 		return
 	}

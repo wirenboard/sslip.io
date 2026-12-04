@@ -57,8 +57,16 @@ func TestReplyCarriesEveryValue(t *testing.T) {
 	if got, want := txtValues(reply), []string{"first", "second"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	if !reply.Header.Authoritative || reply.Header.Truncated || reply.Header.ID != 42 {
-		t.Fatalf("unexpected header %+v", reply.Header)
+	header := reply.Header
+	if !header.Response || !header.Authoritative || !header.RecursionDesired || header.Truncated || header.ID != 42 {
+		t.Fatalf("unexpected header %+v", header)
+	}
+	question := newQuery(t, strings.ToUpper(testName), dnsmessage.TypeTXT).Questions[0]
+	for _, answer := range reply.Answers {
+		h := answer.Header
+		if h.Name != question.Name || h.Type != dnsmessage.TypeTXT || h.Class != dnsmessage.ClassINET || h.TTL != 60 {
+			t.Fatalf("unexpected answer header %+v", h)
+		}
 	}
 }
 
@@ -151,7 +159,11 @@ func TestDNSServerAnswersOverUDP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v: no reply: %v", qtype, err)
 		}
-		if got := txtValues(unpack(t, buf[:n])); !reflect.DeepEqual(got, want) {
+		reply := unpack(t, buf[:n])
+		if !reply.Header.Response {
+			t.Fatalf("%v: reply is not marked as a response", qtype)
+		}
+		if got := txtValues(reply); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%v: got %v, want %v", qtype, got, want)
 		}
 	}
@@ -171,5 +183,18 @@ func TestUpdateAddsValuesNextToExistingOnes(t *testing.T) {
 	}
 	if got, want := txts.get(testName), []string{"first", "second"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestUpdateRejectsValuesLongerThanATXTString(t *testing.T) {
+	txts = newTxtStore(time.Minute)
+	body := `{"domain": "` + testName + `", "txt": "` + strings.Repeat("x", maxTXTValue+1) + `"}`
+	recorder := httptest.NewRecorder()
+	updateTxtHandler(recorder, httptest.NewRequest(http.MethodPost, "/update", strings.NewReader(body)))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want %d", recorder.Code, http.StatusBadRequest)
+	}
+	if got := txts.get(testName); got != nil {
+		t.Fatalf("stored %d values, want none", len(got))
 	}
 }
